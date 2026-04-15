@@ -175,3 +175,101 @@ def nodewise_slope_precision(X, alpha=1.0, q=0.1, solver="hybrid", max_iter=5000
 
     Theta = 0.5 * (Theta + Theta.T)
     return Theta
+
+
+
+
+import numpy as np
+
+def prox_sorted_l1(v, lambdas):
+    v = np.asarray(v, dtype=float)
+    lambdas = np.asarray(lambdas, dtype=float)
+    n = v.size
+    if lambdas.size != n:
+        raise ValueError("lambdas size mismatch")
+    if n == 0:
+        return v.copy()
+
+    abs_v = np.abs(v)
+    order = np.argsort(-abs_v)
+    abs_sorted = abs_v[order]
+    s = abs_sorted - lambdas
+
+    y = s[::-1]
+    vals, wts = [], []
+    for yi in y:
+        vals.append(float(yi))
+        wts.append(1)
+        while len(vals) >= 2 and vals[-2] > vals[-1]:
+            w = wts[-2] + wts[-1]
+            vavg = (wts[-2] * vals[-2] + wts[-1] * vals[-1]) / w
+            vals[-2], wts[-2] = vavg, w
+            vals.pop(); wts.pop()
+
+    y_proj = np.empty_like(y)
+    idx = 0
+    for vavg, w in zip(vals, wts):
+        y_proj[idx:idx + w] = vavg
+        idx += w
+    y_proj = np.maximum(y_proj, 0.0)
+
+    z_sorted = y_proj[::-1]
+    out_abs = np.empty_like(abs_v)
+    out_abs[order] = z_sorted
+    return np.sign(v) * out_abs
+
+
+def gslope_admm(S, lambdas, rho=1.0, max_iter=2000, tol_abs=1e-4, tol_rel=1e-4):
+    S = np.asarray(S, dtype=float)
+    S = 0.5 * (S + S.T)
+    p = S.shape[0]
+    m = p * (p - 1) // 2
+
+    lambdas = np.asarray(lambdas, dtype=float)
+    if lambdas.size != m:
+        raise ValueError("lambda size mismatch")
+
+    iu = np.triu_indices(p, k=1)
+    Theta = np.eye(p)
+    Y = np.eye(p)
+    Z = np.zeros((p, p))
+
+    for _ in range(max_iter):
+        S_tilde = -Z + Y - (1.0 / rho) * S
+        w, Q = np.linalg.eigh(S_tilde)
+        d = 0.5 * (w + np.sqrt(w * w + 4.0 / rho))
+        Theta = (Q * d) @ Q.T
+        Theta = 0.5 * (Theta + Theta.T)
+
+        V = Theta + Z
+        v = V[iu]
+
+        y = prox_sorted_l1(v, lambdas / (2.0 * rho))
+
+        Y_new = V.copy()
+        Y_new[iu] = y
+        Y_new[(iu[1], iu[0])] = y
+        np.fill_diagonal(Y_new, np.diag(V))
+        Y_new = 0.5 * (Y_new + Y_new.T)
+
+        Z = Z + Theta - Y_new
+        Z = 0.5 * (Z + Z.T)
+
+        r = np.linalg.norm(Theta - Y_new, ord="fro")
+        s = rho * np.linalg.norm(Y_new - Y, ord="fro")
+
+        eps_pri = np.sqrt(p * p) * tol_abs + tol_rel * max(
+            np.linalg.norm(Theta, "fro"),
+            np.linalg.norm(Y_new, "fro"),
+        )
+        eps_dual = np.sqrt(p * p) * tol_abs + tol_rel * np.linalg.norm(rho * Z, "fro")
+
+        Y = Y_new
+        if r <= eps_pri and s <= eps_dual:
+            break
+
+    return Theta
+
+def sample_gaussian(n, Sigma, rng):
+    p = Sigma.shape[0]
+    return rng.multivariate_normal(np.zeros(p), Sigma, size=n)
