@@ -1,0 +1,177 @@
+import numpy as np
+import numpy.linalg as la
+import math
+import time
+
+from sklearn.metrics import roc_curve, auc
+from sklearn.covariance import empirical_covariance
+from scipy.stats import t as student_t
+
+
+def normalize_precision(Theta):
+    Theta = 0.5 * (Theta + Theta.T)
+    d = np.clip(np.diag(Theta), 1e-12, None)
+    s = 1.0 / np.sqrt(d)
+    D = np.diag(s)
+    return D @ Theta @ D
+
+
+def upper_abs_scores_from_precision(Theta, iu):
+    Th = normalize_precision(Theta)
+    return np.abs(Th[iu]).astype(float)
+
+
+def sample_student_t(n, Sigma, nu, rng):
+    p = Sigma.shape[0]
+    Z = rng.multivariate_normal(mean=np.zeros(p), cov=Sigma, size=n).astype(float)
+    u = rng.chisquare(df=nu, size=n).astype(float)
+    X = Z / np.sqrt(u / nu)[:, None]
+    return X
+
+
+def pava_decreasing(w):
+    w = np.asarray(w, dtype=float)
+    n = w.size
+    sums = []
+    counts = []
+    starts = []
+    ends = []
+    for i in range(n):
+        sums.append(w[i])
+        counts.append(1)
+        starts.append(i)
+        ends.append(i)
+        while len(sums) >= 2:
+            avg_prev = sums[-2] / counts[-2]
+            avg_last = sums[-1] / counts[-1]
+            if avg_prev >= avg_last:
+                break
+            sums[-2] += sums[-1]
+            counts[-2] += counts[-1]
+            ends[-2] = ends[-1]
+            sums.pop()
+            counts.pop()
+            starts.pop()
+            ends.pop()
+    out = np.empty(n, dtype=float)
+    for s, c, st, en in zip(sums, counts, starts, ends):
+        out[st : en + 1] = s / c
+    out = np.maximum(out, 0.0)
+    return out
+
+
+def prox_sorted_l1(v, lam):
+    v = np.asarray(v, dtype=float)
+    lam = np.asarray(lam, dtype=float)
+    abs_v = np.abs(v)
+    order = np.argsort(-abs_v)
+    abs_sorted = abs_v[order]
+    w = abs_sorted - lam
+    z = pava_decreasing(w)
+    x = np.zeros_like(v)
+    x[order] = z * np.sign(v[order])
+    return x
+
+
+def gslope_lambda_bh(p, n, q=0.1):
+    m = p * (p - 1) // 2
+    k = np.arange(1, m + 1)
+    tq = student_t.ppf(1 - (q * k) / (2 * m), df=max(n - 2, 1))
+    lam = tq / np.sqrt((max(n - 2, 1)) + tq**2)
+    lam = np.maximum.accumulate(lam[::-1])[::-1]
+    lam = np.maximum(lam, 0.0)
+    return lam
+
+
+def gslope_admm(S, lam, rho=1.0, max_iter=2000, tol_abs=1e-4, tol_rel=1e-4):
+    S = np.asarray(S, dtype=float)
+    p = S.shape[0]
+    iu = np.triu_indices(p, 1)
+    m = len(iu[0])
+    lam = np.asarray(lam, dtype=float)
+    if lam.shape[0] != m:
+        raise ValueError(f"lam length mismatch: expected {m}, got {lam.shape[0]}")
+
+    Theta = np.eye(p)
+    Z = np.eye(p)
+    U = np.zeros((p, p))
+
+    for it in range(max_iter):
+        W = rho * (Z - U) - S
+        W = 0.5 * (W + W.T)
+        d, Q = la.eigh(W)
+        theta_eigs = (d + np.sqrt(d * d + 4.0 * rho)) / (2.0 * rho)
+        Theta_new = (Q * theta_eigs) @ Q.T
+
+        V = Theta_new + U
+        V = 0.5 * (V + V.T)
+        z = np.array(V[iu], copy=True)
+        z_prox = prox_sorted_l1(z, lam / rho)
+        Z_new = V.copy()
+        Z_new[iu] = z_prox
+        Z_new[(iu[1], iu[0])] = z_prox
+
+        U_new = U + Theta_new - Z_new
+
+        r_norm = la.norm(Theta_new - Z_new, "fro")
+        s_norm = la.norm(rho * (Z_new - Z), "fro")
+        eps_pri = math.sqrt(p * p) * tol_abs + tol_rel * max(
+            la.norm(Theta_new, "fro"), la.norm(Z_new, "fro")
+        )
+        eps_dual = math.sqrt(p * p) * tol_abs + tol_rel * la.norm(rho * U_new, "fro")
+
+        Theta, Z, U = Theta_new, Z_new, U_new
+        if r_norm <= eps_pri and s_norm <= eps_dual:
+            break
+
+    Theta = 0.5 * (Theta + Theta.T)
+    return Theta, (it + 1)
+
+
+def nodewise_slope_precision(X, alpha=1.0, q=0.1, solver="hybrid", max_iter=5000, tol=1e-4):
+    from sortedl1 import Slope
+
+    X = np.asarray(X, dtype=float)
+    n, p = X.shape
+
+    Xc = X - X.mean(axis=0, keepdims=True)
+    std = Xc.std(axis=0, ddof=1)
+    std = np.clip(std, 1e-12, None)
+    Xs = Xc / std
+
+    Theta = np.zeros((p, p), dtype=float)
+    for j in range(p):
+        y = np.array(Xs[:, j], dtype=float, order="C", copy=True)
+        if j == 0:
+            A = Xs[:, 1:]
+        elif j == p - 1:
+            A = Xs[:, :-1]
+        else:
+            A = np.concatenate([Xs[:, :j], Xs[:, j + 1 :]], axis=1)
+        A = np.array(A, dtype=float, order="F", copy=True)
+
+        model = Slope(
+            alpha=float(alpha),
+            lam=None,
+            lambda_type="bh",
+            q=float(q),
+            fit_intercept=False,
+            solver=str(solver),
+            max_iter=int(max_iter),
+            tol=float(tol),
+            loss="quadratic",
+            scaling="none",
+            centering="none",
+        )
+        model.fit(A, y)
+        beta = np.array(model.coef_, dtype=float, order="C", copy=True)
+
+        r = y - (A @ beta)
+        sigma2 = (r @ r) / float(n) + 1e-12
+
+        Theta[j, j] = 1.0 / sigma2
+        idx = np.r_[0:j, j + 1 : p]
+        Theta[idx, j] = -beta / sigma2
+
+    Theta = 0.5 * (Theta + Theta.T)
+    return Theta
