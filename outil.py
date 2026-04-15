@@ -341,3 +341,54 @@ def l0_nodewise_precision_el0ps(X, lmbd=2.0, beta_l2=1e-6, n_jobs=None):
 
     Theta = 0.5 * (Theta + Theta.T)
     return Theta
+
+
+
+import warnings
+from sklearn.exceptions import ConvergenceWarning
+warnings.filterwarnings("ignore", category=ConvergenceWarning)
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+
+import numpy as np
+
+def normalize_precision(Theta):
+    d = np.sqrt(np.diag(Theta))
+    d = np.clip(d, 1e-12, None)
+    Dinv = np.diag(1.0 / d)
+    return Dinv @ Theta @ Dinv
+
+def upper_abs_scores_from_precision(Theta, iu):
+    Theta_n = normalize_precision(Theta)
+    s = np.abs(Theta_n[iu])
+    if not np.all(np.isfinite(s)):
+        raise ValueError("y_score has NaN/Inf")
+    return s
+
+def empirical_covariance_np(X, assume_centered=True):
+    if not assume_centered:
+        X = X - X.mean(axis=0, keepdims=True)
+    return (X.T @ X) / X.shape[0]
+
+def sample_student_t(n, Sigma, nu, rng):
+    p = Sigma.shape[0]
+    Z = rng.multivariate_normal(np.zeros(p), Sigma, size=n)
+    g = rng.chisquare(df=nu, size=n)
+    return Z / np.sqrt(g / nu)[:, None]
+
+def _extract_theta(out):
+    if isinstance(out, np.ndarray):
+        return out
+    if isinstance(out, (tuple, list)):
+        for item in out:
+            if isinstance(item, np.ndarray) and item.ndim == 2 and item.shape[0] == item.shape[1]:
+                return item
+        if isinstance(out[0], np.ndarray):
+            return out[0]
+    raise TypeError(f"Cannot extract Theta from type={type(out)}")
+
+def _extract_iters(out):
+    if isinstance(out, (tuple, list)):
+        for item in reversed(out):
+            if isinstance(item, (int, np.integer)):
+                return int(item)
+    return None
