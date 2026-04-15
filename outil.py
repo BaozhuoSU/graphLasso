@@ -273,3 +273,71 @@ def gslope_admm(S, lambdas, rho=1.0, max_iter=2000, tol_abs=1e-4, tol_rel=1e-4):
 def sample_gaussian(n, Sigma, rng):
     p = Sigma.shape[0]
     return rng.multivariate_normal(np.zeros(p), Sigma, size=n)
+
+
+
+
+
+import os
+import numpy as np
+from joblib import Parallel, delayed
+
+def _l0_one_node(j, Xs, lmbd, beta_l2):
+    from el0ps.datafit import Leastsquares
+    from el0ps.penalty import L2norm
+    from el0ps.solver import BnbSolver
+
+    n, p = Xs.shape
+
+    y = np.array(Xs[:, j], dtype=np.float64, order="C", copy=True)
+
+    if j == 0:
+        A = Xs[:, 1:]
+        idx = np.arange(1, p)
+    elif j == p - 1:
+        A = Xs[:, :-1]
+        idx = np.arange(0, p - 1)
+    else:
+        A = np.concatenate([Xs[:, :j], Xs[:, j + 1 :]], axis=1)
+        idx = np.r_[0:j, j + 1 : p]
+
+    A = np.array(A, dtype=np.float64, order="C", copy=True)
+
+    solver = BnbSolver()
+    penalty = L2norm(beta=float(beta_l2))
+    datafit = Leastsquares(y)
+
+    res = solver.solve(datafit, penalty, A, float(lmbd))
+    beta = np.array(res.x, dtype=np.float64, order="C", copy=True)
+
+    r = y - A @ beta
+    sigma2 = float((r @ r) / n) + 1e-12
+
+    return j, idx, beta, sigma2
+
+
+def l0_nodewise_precision_el0ps(X, lmbd=2.0, beta_l2=1e-6, n_jobs=None):
+    X = np.asarray(X, dtype=np.float64)
+    n, p = X.shape
+
+    Xc = X - X.mean(axis=0, keepdims=True)
+    s = Xc.std(axis=0, ddof=1, keepdims=True)
+    s = np.clip(s, 1e-12, None)
+    Xs = np.array(Xc / s, dtype=np.float64, order="C", copy=True)
+
+    if n_jobs is None:
+        n_jobs = min(p, os.cpu_count() or 1)
+
+    out = Parallel(
+        n_jobs=n_jobs,
+        backend="loky",
+        batch_size=1
+    )(delayed(_l0_one_node)(j, Xs, lmbd, beta_l2) for j in range(p))
+
+    Theta = np.zeros((p, p), dtype=np.float64)
+    for j, idx, beta, sigma2 in out:
+        Theta[j, j] = 1.0 / sigma2
+        Theta[idx, j] = -beta / sigma2
+
+    Theta = 0.5 * (Theta + Theta.T)
+    return Theta
